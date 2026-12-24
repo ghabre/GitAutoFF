@@ -296,6 +296,8 @@ function Test-CanFastForwardWithStatusEntries {
         [AllowEmptyCollection()]
         [object[]]$StatusEntries,
 
+        [string]$Upstream = '@{u}',
+
         [Parameter(Mandatory = $true)]
         [int]$TimeoutSeconds
     )
@@ -314,7 +316,7 @@ function Test-CanFastForwardWithStatusEntries {
         return $true
     }
 
-    $changedPathsResult = Invoke-Git -RepoPath $RepoPath -Arguments @('diff', '--name-only', '-z', 'HEAD..@{u}') -TimeoutSeconds $TimeoutSeconds
+    $changedPathsResult = Invoke-Git -RepoPath $RepoPath -Arguments @('diff', '--name-only', '-z', "HEAD..$Upstream") -TimeoutSeconds $TimeoutSeconds
     if ($changedPathsResult.ExitCode -ne 0) {
         return $false
     }
@@ -367,15 +369,12 @@ try {
                 $branch = '(detached)'
             }
 
+            $previousUpstream = Invoke-Git -RepoPath $repo -Arguments @('rev-parse', '--symbolic-full-name', '@{u}') -TimeoutSeconds $CommandTimeoutSeconds
+            $previousUpstreamHead = Invoke-Git -RepoPath $repo -Arguments @('rev-parse', '--verify', '@{u}') -TimeoutSeconds $CommandTimeoutSeconds
+
             $fetchResult = Invoke-Git -RepoPath $repo -Arguments @('fetch', '--all', '--prune', '--quiet') -TimeoutSeconds $CommandTimeoutSeconds
             if ($fetchResult.ExitCode -ne 0) {
                 Write-RepoLog -Path $LogPath -RepoPath $repo -Branch $branch -Action 'error' -Message $fetchResult.Output
-                continue
-            }
-
-            $upstreamResult = Invoke-Git -RepoPath $repo -Arguments @('rev-parse', '--abbrev-ref', '--symbolic-full-name', '@{u}') -TimeoutSeconds $CommandTimeoutSeconds
-            if ($upstreamResult.ExitCode -ne 0 -or -not $upstreamResult.Output) {
-                Write-RepoLog -Path $LogPath -RepoPath $repo -Branch $branch -Action 'skipped-no-upstream'
                 continue
             }
 
@@ -386,13 +385,78 @@ try {
             }
 
             $statusEntries = @(Get-PorcelainStatusEntries -StatusOutput $statusResult.Output)
-            if (-not (Test-CanFastForwardWithStatusEntries -RepoPath $repo -StatusEntries $statusEntries -TimeoutSeconds $CommandTimeoutSeconds)) {
+            $upstream = '@{u}'
+            $upstreamResult = Invoke-Git -RepoPath $repo -Arguments @('rev-parse', '--verify', $upstream) -TimeoutSeconds $CommandTimeoutSeconds
+            if ($upstreamResult.ExitCode -ne 0) {
+                if ($previousUpstream.ExitCode -ne 0 -or $previousUpstreamHead.ExitCode -ne 0 -or
+                    -not $previousUpstream.Output.StartsWith('refs/remotes/origin/', [System.StringComparison]::Ordinal)) {
+                    Write-RepoLog -Path $LogPath -RepoPath $repo -Branch $branch -Action 'skipped-no-upstream'
+                    continue
+                }
+
+                $headResult = Invoke-Git -RepoPath $repo -Arguments @('rev-parse', 'HEAD') -TimeoutSeconds $CommandTimeoutSeconds
+                if ($headResult.ExitCode -ne 0) {
+                    Write-RepoLog -Path $LogPath -RepoPath $repo -Branch $branch -Action 'error' -Message $headResult.Output
+                    continue
+                }
+                if ($headResult.Output -ne $previousUpstreamHead.Output) {
+                    Write-RepoLog -Path $LogPath -RepoPath $repo -Branch $branch -Action 'skipped-diverged' -Message 'Local branch differs from its deleted upstream.'
+                    continue
+                }
+                if ($statusEntries.Count -gt 0) {
+                    Write-RepoLog -Path $LogPath -RepoPath $repo -Branch $branch -Action 'skipped-dirty'
+                    continue
+                }
+
+                $trunkResult = Invoke-Git -RepoPath $repo -Arguments @('symbolic-ref', '--quiet', 'refs/remotes/origin/HEAD') -TimeoutSeconds $CommandTimeoutSeconds
+                foreach ($candidate in @($trunkResult.Output, 'refs/remotes/origin/main')) {
+                    if (-not $candidate.StartsWith('refs/remotes/origin/', [System.StringComparison]::Ordinal)) {
+                        continue
+                    }
+                    $upstream = $candidate
+                    $trunkHeadResult = Invoke-Git -RepoPath $repo -Arguments @('rev-parse', '--verify', "$upstream^{commit}") -TimeoutSeconds $CommandTimeoutSeconds
+                    if ($trunkHeadResult.ExitCode -eq 0) {
+                        break
+                    }
+                }
+                if ($trunkHeadResult.ExitCode -ne 0) {
+                    Write-RepoLog -Path $LogPath -RepoPath $repo -Branch $branch -Action 'skipped-no-trunk' -Message $trunkHeadResult.Output
+                    continue
+                }
+
+                $trunk = $upstream.Substring('refs/remotes/origin/'.Length)
+                $localTrunk = Invoke-Git -RepoPath $repo -Arguments @('show-ref', '--verify', '--quiet', "refs/heads/$trunk") -TimeoutSeconds $CommandTimeoutSeconds
+                if ($localTrunk.ExitCode -eq 0) {
+                    $ancestorResult = Invoke-Git -RepoPath $repo -Arguments @('merge-base', '--is-ancestor', "refs/heads/$trunk", $upstream) -TimeoutSeconds $CommandTimeoutSeconds
+                    if ($ancestorResult.ExitCode -ne 0) {
+                        $action = if ($ancestorResult.ExitCode -eq 1) { 'skipped-diverged' } else { 'error' }
+                        Write-RepoLog -Path $LogPath -RepoPath $repo -Branch $branch -Action $action -Message "Cannot fast-forward $trunk. $($ancestorResult.Output)"
+                        continue
+                    }
+                    $checkoutArguments = @('checkout', '--quiet', '--no-overwrite-ignore', $trunk, '--')
+                } elseif ($localTrunk.ExitCode -eq 1) {
+                    $checkoutArguments = @('checkout', '--quiet', '--no-overwrite-ignore', '-b', $trunk, '--track', $upstream, '--')
+                } else {
+                    Write-RepoLog -Path $LogPath -RepoPath $repo -Branch $branch -Action 'error' -Message $localTrunk.Output
+                    continue
+                }
+
+                $checkoutResult = Invoke-Git -RepoPath $repo -Arguments $checkoutArguments -TimeoutSeconds $CommandTimeoutSeconds
+                if ($checkoutResult.ExitCode -ne 0) {
+                    Write-RepoLog -Path $LogPath -RepoPath $repo -Branch $branch -Action 'error' -Message $checkoutResult.Output
+                    continue
+                }
+                Write-RepoLog -Path $LogPath -RepoPath $repo -Branch $trunk -Action 'switched-to-trunk' -Message "Deleted upstream for $branch; local branch preserved."
+                $branch = $trunk
+            }
+
+            if (-not (Test-CanFastForwardWithStatusEntries -RepoPath $repo -StatusEntries $statusEntries -Upstream $upstream -TimeoutSeconds $CommandTimeoutSeconds)) {
                 Write-RepoLog -Path $LogPath -RepoPath $repo -Branch $branch -Action 'skipped-dirty'
                 continue
             }
 
             $headResult = Invoke-Git -RepoPath $repo -Arguments @('rev-parse', 'HEAD') -TimeoutSeconds $CommandTimeoutSeconds
-            $upstreamHeadResult = Invoke-Git -RepoPath $repo -Arguments @('rev-parse', '@{u}') -TimeoutSeconds $CommandTimeoutSeconds
+            $upstreamHeadResult = Invoke-Git -RepoPath $repo -Arguments @('rev-parse', $upstream) -TimeoutSeconds $CommandTimeoutSeconds
             if ($headResult.ExitCode -ne 0 -or $upstreamHeadResult.ExitCode -ne 0) {
                 Write-RepoLog -Path $LogPath -RepoPath $repo -Branch $branch -Action 'error' -Message (($headResult.Output, $upstreamHeadResult.Output) -join ' ')
                 continue
@@ -403,9 +467,9 @@ try {
                 continue
             }
 
-            $ancestorResult = Invoke-Git -RepoPath $repo -Arguments @('merge-base', '--is-ancestor', 'HEAD', '@{u}') -TimeoutSeconds $CommandTimeoutSeconds
+            $ancestorResult = Invoke-Git -RepoPath $repo -Arguments @('merge-base', '--is-ancestor', 'HEAD', $upstream) -TimeoutSeconds $CommandTimeoutSeconds
             if ($ancestorResult.ExitCode -eq 0) {
-                $mergeResult = Invoke-Git -RepoPath $repo -Arguments @('merge', '--ff-only', '--quiet') -TimeoutSeconds $CommandTimeoutSeconds
+                $mergeResult = Invoke-Git -RepoPath $repo -Arguments @('merge', '--ff-only', '--no-overwrite-ignore', '--quiet', $upstream) -TimeoutSeconds $CommandTimeoutSeconds
                 if ($mergeResult.ExitCode -eq 0) {
                     Write-RepoLog -Path $LogPath -RepoPath $repo -Branch $branch -Action 'fast-forwarded'
                 } else {

@@ -9,6 +9,8 @@ It discovers repositories recursively by finding `.git` directories, skips commo
 - there are no staged or unstaged tracked changes
 - any untracked files do not overlap paths changed by the upstream fast-forward
 
+When the fetch prunes the branch's deleted `origin` upstream, it switches the repo to trunk (`origin/HEAD`, else `origin/main`) and fast-forwards that. It does so only if the working tree is clean, untracked files included, and `HEAD` matches the deleted upstream. The local branch is kept.
+
 It never rebases, never creates merge commits, never prompts for credentials, and exits `0` even when individual repos fail.
 
 ## Files
@@ -78,6 +80,8 @@ Actions include:
 - `skipped-dirty`
 - `skipped-no-upstream`
 - `skipped-diverged`
+- `skipped-no-trunk`
+- `switched-to-trunk`
 - `error`
 
 If a daily log exceeds about 5 MB, it rotates to `.log.1`.
